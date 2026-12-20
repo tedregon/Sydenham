@@ -402,12 +402,20 @@
         const COLLISION_GAP_PX = 4;
         const INTRO_STAGGER_MS = 120;
         const INTRO_DURATION_MS = 780;
+        const LAST_GOOD_MAX_AGE_MS = 30 * 60000;
         const TFL_ARRIVALS_URL = 'https://api.tfl.gov.uk/StopPoint/910GSYDENHM/Arrivals?lineId=windrush';
-        const NATIONAL_RAIL_URL = 'https://national-rail-api.davwheat.dev/departures/SYD/20';
+        const TFL_JOURNEYS_URL = 'https://api.tfl.gov.uk/Journey/JourneyResults/910GSYDENHM/to';
+        const OVERGROUND_PLATFORMS = { inbound: '1', outbound: '2' };
+        // At Sydenham the destination decides the platform.
+        const SOUTHERN_ROUTES = [
+            { platform: '1', destination: 'London Bridge', stopId: '910GLNDNBDC' },
+            { platform: '2', destination: 'London Victoria', stopId: '910GVICTRIC' }
+        ];
         const portraitQuery = window.matchMedia('(orientation: portrait)');
         const reduceMotionQuery = window.matchMedia('(prefers-reduced-motion: reduce)');
 
         let latestDepartures = [];
+        const lastGood = {};
         let allowMotion = true;
         let introPlayed = false;
         let introLockUntil = 0;
@@ -418,19 +426,36 @@
                 fetchSouthernDepartures()
             ]);
 
-            const overground = overgroundResult.status === 'fulfilled' ? overgroundResult.value : [];
-            const southern = southernResult.status === 'fulfilled' ? southernResult.value : [];
+            const overground = departuresOrLastGood('overground', overgroundResult);
+            const southern = departuresOrLastGood('southern', southernResult);
+            const overgroundFailed = overgroundResult.status === 'rejected';
+            const southernFailed = southernResult.status === 'rejected';
 
-            if (overgroundResult.status === 'rejected' && southernResult.status === 'rejected') {
+            if (overgroundFailed && southernFailed) {
                 setStatus('Error fetching departure data. Please try again later.', true);
-                latestDepartures = [];
-                renderTrains([]);
-                return;
+            } else if (southernFailed) {
+                setStatus('Live Southern data is unavailable', true);
+            } else if (overgroundFailed) {
+                setStatus('Live Overground data is unavailable', true);
+            } else {
+                setStatus('');
             }
 
-            setStatus('');
             latestDepartures = [...overground, ...southern];
             renderTrains(latestDepartures);
+        }
+
+        // A failed refresh keeps the operator's last known trains for a while
+        // instead of wiping them from the map.
+        function departuresOrLastGood(operator, result) {
+            if (result.status === 'fulfilled') {
+                lastGood[operator] = { departures: result.value, at: Date.now() };
+                return result.value;
+            }
+
+            console.warn(`${operator} departures failed:`, result.reason);
+            const saved = lastGood[operator];
+            return saved && Date.now() - saved.at <= LAST_GOOD_MAX_AGE_MS ? saved.departures : [];
         }
 
         async function fetchOvergroundDepartures() {
@@ -449,7 +474,10 @@
                         departure.expectedArrival
                     ].join('|')}`,
                     operator: 'overground',
-                    platform: parsePlatform(departure.platformName),
+                    // TfL only names the platform close to arrival; direction is always given.
+                    platform: parsePlatform(departure.platformName)
+                        || OVERGROUND_PLATFORMS[departure.direction]
+                        || null,
                     destination: cleanDestination(departure.destinationName),
                     expectedArrival: new Date(departure.expectedArrival),
                     cancelled: false
@@ -457,36 +485,32 @@
         }
 
         async function fetchSouthernDepartures() {
-            const response = await fetch(NATIONAL_RAIL_URL);
+            const routes = await Promise.all(SOUTHERN_ROUTES.map(fetchSouthernRoute));
+            return routes.flat();
+        }
+
+        async function fetchSouthernRoute({ platform, destination, stopId }) {
+            // LeastInterchange stops indirect routes using up the three results.
+            const response = await fetch(
+                `${TFL_JOURNEYS_URL}/${stopId}?mode=national-rail&journeyPreference=LeastInterchange`
+            );
             if (!response.ok) {
-                throw new Error('National Rail response was not ok');
+                throw new Error(`TfL journeys to ${destination} response was not ok`);
             }
 
             const data = await response.json();
-            const services = data.trainServices || [];
-
-            return services
-                .filter(service => service.operatorCode === 'SN')
-                .map(service => {
-                    const cancelled = Boolean(service.isCancelled) || service.etd === 'Cancelled';
-                    const expectedArrival = cancelled ? null : parseBoardTime(service.etd, service.std);
-                    const destination = cleanDestination(service.destination?.[0]?.locationName);
-
-                    return {
-                        id: `sn-${service.serviceId || service.rid || [
-                            service.std,
-                            destination,
-                            service.platform
-                        ].join('|')}`,
-                        operator: 'southern',
-                        platform: parsePlatform(service.platform),
-                        destination,
-                        expectedArrival,
-                        cancelled,
-                        delayed: service.etd === 'Delayed'
-                    };
-                })
-                .filter(service => service.destination);
+            return (data.journeys || [])
+                .filter(journey => journey.legs.length === 1)
+                .map(journey => journey.legs[0])
+                .filter(leg => leg.routeOptions?.[0]?.lineIdentifier?.id === 'southern')
+                .map(leg => ({
+                    id: `sn-${platform}-${leg.scheduledDepartureTime || leg.departureTime}`,
+                    operator: 'southern',
+                    platform,
+                    destination,
+                    expectedArrival: new Date(leg.departureTime),
+                    cancelled: false
+                }));
         }
 
         function isPortrait() {
@@ -869,26 +893,6 @@
             if (!match) return null;
             if (match[1] === '1' || match[1] === '2') return match[1];
             return null;
-        }
-
-        function parseBoardTime(etd, std) {
-            const time = etd && /^\d{2}:\d{2}$/.test(etd) ? etd : std;
-            if (!time || !/^\d{2}:\d{2}$/.test(time)) {
-                return null;
-            }
-
-            const [hours, minutes] = time.split(':').map(Number);
-            const expected = new Date();
-            expected.setSeconds(0, 0);
-            expected.setHours(hours, minutes, 0, 0);
-
-            // After midnight, board times near 00:xx should roll to the next day.
-            const now = new Date();
-            if (expected.getTime() < now.getTime() - 30 * 60000) {
-                expected.setDate(expected.getDate() + 1);
-            }
-
-            return expected;
         }
 
         function cleanDestination(name) {

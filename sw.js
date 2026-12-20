@@ -1,4 +1,4 @@
-const CACHE_NAME = 'sydenham-departures-v11';
+const CACHE_NAME = 'sydenham-departures-v12';
 // Resolve against sw.js URL so this works at repo root OR GitHub Pages project paths (/Sydenham/).
 const base = new URL('.', self.location).href;
 const urlsToCache = [
@@ -19,6 +19,18 @@ self.addEventListener('install', event => {
   event.waitUntil(
     caches.open(CACHE_NAME)
       .then(cache => cache.addAll(urlsToCache))
+  );
+});
+
+// caches.match() searches every cache, so stale versions must be removed
+// or returning visitors keep getting the old page.
+self.addEventListener('activate', event => {
+  event.waitUntil(
+    caches.keys().then(names => Promise.all(
+      names
+        .filter(name => name.startsWith('sydenham-departures-') && name !== CACHE_NAME)
+        .map(name => caches.delete(name))
+    ))
   );
 });
 
